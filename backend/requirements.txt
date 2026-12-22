@@ -6,7 +6,7 @@ numpy==2.3.2
 # the CVE-2026-80047 fix (the advisory's "<= 5.8.1" range is wrong) and torch
 # 2.14.0 the first with the CVE-2025-3000 fix (2.13.0 still crashes). Every
 # torchaudio before 2.11.1 pins torch exactly; silero-vad imports torchaudio.
-transformers==5.17.0
+transformers==5.25.0
 torch==2.14.1
 torchaudio==2.11.1
 huggingface-hub==1.22.0
