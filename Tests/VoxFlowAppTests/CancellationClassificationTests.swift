@@ -67,4 +67,60 @@ final class CancellationClassificationTests: XCTestCase {
         XCTAssertNil(AppCoordinator.captureErrorAuditReason(URLError(.timedOut)))
         XCTAssertNil(AppCoordinator.captureErrorAuditReason(AudioCaptureError.captureNotRunning))
     }
+
+    // MARK: - Device change mid-capture (quick dictation)
+
+    private func pcm(seconds: Double, amplitude: Int16) -> CapturedAudio {
+        let samples = [Int16](repeating: amplitude, count: Int(16_000 * seconds))
+        return CapturedAudio(
+            pcm: samples.withUnsafeBufferPointer { Data(buffer: $0) }, sampleRate: 16_000)
+    }
+
+    /// Field receipts (2026-09-05, 09-18, 10-25): a device change discarded
+    /// the whole quick dictation although the words before it were buffered.
+    func testAudioBufferedBeforeADeviceChangeIsSalvaged() {
+        let spoken = pcm(seconds: 4, amplitude: 3_000)
+        let salvaged = AppCoordinator.salvageableInterruptedAudio(spoken, eligibleLane: true)
+        XCTAssertEqual(salvaged?.pcm, spoken.pcm)
+    }
+
+    func testNothingIsSalvagedWithoutUsableAudio() {
+        XCTAssertNil(AppCoordinator.salvageableInterruptedAudio(nil, eligibleLane: true))
+        XCTAssertNil(AppCoordinator.salvageableInterruptedAudio(
+            pcm(seconds: 4, amplitude: 0), eligibleLane: true), "dead air")
+        XCTAssertNil(AppCoordinator.salvageableInterruptedAudio(
+            pcm(seconds: TranscriptGate.minAudioSeconds / 2, amplitude: 3_000),
+            eligibleLane: true), "under the minimum length")
+    }
+
+    /// The command lane and calibration must not act on half an utterance.
+    func testIneligibleLanesAreNeverSalvaged() {
+        XCTAssertNil(AppCoordinator.salvageableInterruptedAudio(
+            pcm(seconds: 4, amplitude: 3_000), eligibleLane: false))
+    }
+
+    /// The device-change path end to end at the service's state level: the
+    /// audio parked by the invalidation is what the salvage returns.
+    func testInvalidatedCaptureAudioReachesTheSalvage() {
+        var state = AudioCaptureService.State()
+        let generation = AudioCaptureService.resetForCapture(state: &state, onCaptureLive: nil)
+        let spoken = pcm(seconds: 2, amplitude: 3_000)
+        _ = AudioCaptureService.ingest(state: &state, chunk: spoken.pcm, generation: generation)
+        AudioCaptureService.invalidate(state: &state)
+
+        let salvaged = AppCoordinator.salvageableInterruptedAudio(
+            AudioCaptureService.takeInvalidatedAudio(state: &state), eligibleLane: true)
+        XCTAssertEqual(salvaged?.pcm, spoken.pcm)
+        XCTAssertNil(AudioCaptureService.takeInvalidatedAudio(state: &state), "returned once")
+    }
+
+    /// A salvaged transcript is missing its end, so it is always reviewed.
+    func testInterruptedCaptureIsReviewedNeverAutoInserted() {
+        for behavior in InsertBehavior.allCases {
+            XCTAssertEqual(
+                AppCoordinator.insertBehavior(behavior, captureInterrupted: true), .alwaysReview)
+            XCTAssertEqual(
+                AppCoordinator.insertBehavior(behavior, captureInterrupted: false), behavior)
+        }
+    }
 }

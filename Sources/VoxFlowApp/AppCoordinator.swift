@@ -222,6 +222,11 @@ final class AppCoordinator: ObservableObject {
     private var capturedVoiceActions: CapturedVoiceActions?
     private var capturedAutoSubmitMode: AutoSubmitMode = .off
     private var capturedInsertionFocus: CapturedInsertionFocus?
+    /// True while the capture being processed was cut short by an input-device
+    /// change and its buffered audio was salvaged. Such a transcript is
+    /// incomplete, so it goes to review and is never auto-inserted, matched as
+    /// a skill, action or snippet, or submitted. Reset at every capture start.
+    private var captureInterruptedByDeviceChange = false
     private var lastTranscriptionConfidence: Double = 0.0
     /// Audio stats of the last decoded capture (true input level, pre-gain),
     /// threaded onto the workflow request → candidate → insert receipt so
@@ -785,6 +790,7 @@ final class AppCoordinator: ObservableObject {
         }
 
         state.resetForNewCapture()
+        captureInterruptedByDeviceChange = false
         // A backend crash-respawn (python + torch import) must not land while
         // audio is flowing — the manager defers it until this clears.
         backendManager.setCaptureActive(true)
@@ -1000,8 +1006,63 @@ final class AppCoordinator: ObservableObject {
         commandLane ? "command_lane" : "quick_dictation"
     }
 
+    /// The audio a device change left behind, when it is worth transcribing.
+    /// Three field receipts (2026-09-05, 09-18, 10-25) show quick dictations
+    /// discarded whole at a device change although the words spoken before it
+    /// were still buffered. Nil keeps the old outcome (a `device_changed`
+    /// receipt and "try again"): nothing buffered, a lane that must not act
+    /// on half an utterance (command lane, calibration), a clip under the
+    /// minimum length, or dead air.
+    nonisolated static func salvageableInterruptedAudio(
+        _ audio: CapturedAudio?, eligibleLane: Bool
+    ) -> CapturedAudio? {
+        guard eligibleLane, let audio,
+              audio.durationSeconds >= TranscriptGate.minAudioSeconds,
+              !audio.isSilent else { return nil }
+        return audio
+    }
+
+    /// An interrupted capture is reviewed, never auto-inserted: its tail is
+    /// missing, and the user should see that before the text lands anywhere.
+    nonisolated static func insertBehavior(
+        _ behavior: InsertBehavior, captureInterrupted: Bool
+    ) -> InsertBehavior {
+        captureInterrupted ? .alwaysReview : behavior
+    }
+
+    /// Stops the capture. A device change makes `stopCapture()` throw without
+    /// the PCM; the audio buffered before the change is then taken from
+    /// `takeInvalidatedAudio()` (as the cockpit does), kept as a clip with a
+    /// `device_changed` receipt, and returned for transcription into review.
+    private func stopCaptureSalvagingDeviceChange(commandLane: Bool) throws -> CapturedAudio {
+        do {
+            return try audioCapture.stopCapture()
+        } catch AudioCaptureError.deviceChanged {
+            let eligible = !commandLane && state.onboardingPhase != .calibrating
+            guard let salvaged = Self.salvageableInterruptedAudio(
+                audioCapture.takeInvalidatedAudio(), eligibleLane: eligible) else {
+                throw AudioCaptureError.deviceChanged
+            }
+            log.warning("Capture invalidated by audio device change — transcribing the \(String(format: "%.1f", salvaged.durationSeconds))s buffered before it")
+            captureInterruptedByDeviceChange = true
+            let retained = rejectedAudio.store(
+                pcm: salvaged.pcm, sampleRate: salvaged.sampleRate, reason: "device_changed")
+            insertionAudit.recordRejection(
+                text: "",
+                reason: "device_changed",
+                confidence: 0,
+                durationSeconds: salvaged.durationSeconds,
+                source: "capture_error",
+                rmsEnergy: salvaged.rmsEnergy,
+                audioFile: retained?.path,
+                detail: "audio before the change kept and sent to review"
+            )
+            return salvaged
+        }
+    }
+
     private func stopAndValidateAudio(commandLane: Bool) throws -> CapturedAudio? {
-        let capturedAudio = try audioCapture.stopCapture()
+        let capturedAudio = try stopCaptureSalvagingDeviceChange(commandLane: commandLane)
         // Cue AFTER the tap is gone: played any earlier, the Basso onset can
         // bleed into the capture tail via the speakers. The pipeline Task
         // starts immediately after the user's stop, so the delay is ~ms.
@@ -1071,12 +1132,15 @@ final class AppCoordinator: ObservableObject {
         // (it was cockpit-only). Biasing improves recognition; this catches
         // what biasing missed.
         let recognizedText = transcription.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // A capture cut short by a device change is prose for review only:
+        // half an utterance must not run a skill, an action or a snippet.
+        let interrupted = captureInterruptedByDeviceChange
         let resolvedSkill: SpokenSkill? = state.workflowMode == .dictation && !commandLane
-            && state.onboardingPhase != .calibrating
+            && state.onboardingPhase != .calibrating && !interrupted
             ? capturedSkillMatcher?.resolve(recognizedText, targetBundleID: capturedTargetApp?.bundleIdentifier)
             : nil
         let resolvedAction: ComputerAction? = state.workflowMode == .dictation && !commandLane
-            && state.onboardingPhase != .calibrating && resolvedSkill == nil
+            && state.onboardingPhase != .calibrating && resolvedSkill == nil && !interrupted
             && capturedVoiceActions?.mode.includesComputerActions == true
             ? computerActionSettings.catalog.resolve(recognizedText,
                 enabledIDs: capturedVoiceActions?.enabledIDs ?? [],
@@ -1229,7 +1293,7 @@ final class AppCoordinator: ObservableObject {
         // sent through the provider. `.snippets` is read live (on the main actor)
         // so Settings edits take effect immediately; reserved/action-word
         // precedence is guaranteed by resolveSnippet.
-        if let snippet = VoiceCommandRouter.resolveSnippet(
+        if !interrupted, let snippet = VoiceCommandRouter.resolveSnippet(
             acceptedText, snippets: cockpitSnippets.snippets, context: .quickOnly) {
             let appLabel = state.focusTarget.appName ?? "app"
             // Final cancellation gate: a snippet is built after STT, so a cancel
@@ -1260,6 +1324,9 @@ final class AppCoordinator: ObservableObject {
         // words may be missing instead of trusting a silently-truncated insert.
         // Tail gap = the DECODER stopped early (session 29 tail-loss class);
         // coverage shortfall = the DEVICE dropped audio mid-capture.
+        if interrupted {
+            state.statusLine += " — microphone changed mid-recording; the end is missing"
+        }
         if let gap = transcription.speechTailGapSeconds {
             state.statusLine += String(
                 format: " — may be incomplete (last ~%.0f s not transcribed)", gap)
@@ -1990,7 +2057,9 @@ final class AppCoordinator: ObservableObject {
             guard let self else { return }
             let profile = self.resolveEffectiveProfile()
             let effectiveTone = profile?.tone ?? self.state.toneStyle
-            let effectiveInsert = profile?.insertBehavior ?? self.state.insertBehavior
+            let effectiveInsert = Self.insertBehavior(
+                profile?.insertBehavior ?? self.state.insertBehavior,
+                captureInterrupted: self.captureInterruptedByDeviceChange)
 
             var request = DictationWorkflowRequest(
                 sessionID: sessionID,
@@ -2012,7 +2081,8 @@ final class AppCoordinator: ObservableObject {
             // stage the pipeline already recorded before handing off here.
             request.pipelineStartedAt = trace.startedAt
             request.sttMs = trace.durationMs(of: "stt")
-            request.autoSubmit = self.capturedAutoSubmitMode.includes(voiceActionPrompt: false)
+            request.autoSubmit = !self.captureInterruptedByDeviceChange
+                && self.capturedAutoSubmitMode.includes(voiceActionPrompt: false)
             request.insertionFocus = self.capturedInsertionFocus
 
             try await self.dictationWorkflow.processDictation(request) { name, startedAt, detail in
@@ -2038,7 +2108,9 @@ final class AppCoordinator: ObservableObject {
                 consentToken: consentToken,
                 allowRaw: allowRaw,
                 toneStyle: profile?.tone ?? self.state.toneStyle,
-                insertBehavior: profile?.insertBehavior ?? self.state.insertBehavior,
+                insertBehavior: Self.insertBehavior(
+                    profile?.insertBehavior ?? self.state.insertBehavior,
+                    captureInterrupted: self.captureInterruptedByDeviceChange),
                 sttBackend: self.state.sttBackend,
                 targetApp: self.capturedTargetApp
             )
