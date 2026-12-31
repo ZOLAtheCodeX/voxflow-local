@@ -6,6 +6,17 @@ All notable changes to VoxFlow Local are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- A quick dictation is no longer thrown away when the microphone changes
+  mid-recording (AirPods connecting, for example). The receipt log shows
+  this happened three times (2026-09-05, 09-18, 10-25): the capture ended
+  with "Audio device changed — try again" and the words already spoken
+  were discarded. The audio buffered before the change is now transcribed
+  and opened for review with a note that the end is missing. It is never
+  auto-inserted, submitted, or matched as a skill, voice action or
+  snippet. The clip is kept and the `device_changed` receipt names it.
+  The command lane and calibration keep the old behaviour.
+
 ## [0.1.7] — 2026-11-11
 
 A crash-fix release. The v0.1.6 watch ended on 2026-11-06, when an
